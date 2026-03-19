@@ -54,7 +54,7 @@ check_dependencies() {
     
     # Check for nmap
     if ! command -v nmap &> /dev/null; then
-        echo -e "${RED}[!] nmap not found. Installing recommended...${NC}"
+        echo -e "${RED}[!] nmap not found. Some features may be limited${NC}"
         echo -e "${YELLOW}Install with: sudo apt-get install nmap (Linux) or brew install nmap (Mac)${NC}"
     else
         echo -e "${GREEN}[✓] nmap found${NC}"
@@ -62,14 +62,14 @@ check_dependencies() {
     
     # Check for netcat
     if ! command -v nc &> /dev/null; then
-        echo -e "${RED}[!] netcat not found${NC}"
+        echo -e "${YELLOW}[!] netcat not found. Some features may be limited${NC}"
     else
         echo -e "${GREEN}[✓] netcat found${NC}"
     fi
     
     # Check for hping3
     if ! command -v hping3 &> /dev/null; then
-        echo -e "${YELLOW}[!] hping3 not found (optional - for advanced scans)${NC}"
+        echo -e "${YELLOW}[!] hping3 not found (SYN scan will be limited)${NC}"
     else
         echo -e "${GREEN}[✓] hping3 found${NC}"
     fi
@@ -81,35 +81,35 @@ check_dependencies() {
 validate_ip() {
     local ip=$1
     if [[ $ip =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
+        # Check each octet is between 0-255
+        IFS='.' read -r -a octets <<< "$ip"
+        for octet in "${octets[@]}"; do
+            if ((octet < 0 || octet > 255)); then
+                return 1
+            fi
+        done
         return 0
     else
         return 1
     fi
 }
 
-# Function to scan single port with netcat
-scan_port_nc() {
-    local host=$1
-    local port=$2
-    local timeout=$3
-    
-    timeout $timeout bash -c "echo >/dev/tcp/$host/$port" 2>/dev/null && echo -e "${GREEN}OPEN${NC}" || echo -e "${RED}CLOSED/FILTERED${NC}"
-}
-
-# Function for TCP Connect scan
+# FIXED: Function for TCP Connect scan
 tcp_connect_scan() {
     echo -e "\n${CYAN}[*] Starting TCP Connect Scan on $TARGET${NC}"
     echo -e "${CYAN}[*] Scanning ports $START_PORT to $END_PORT${NC}\n"
     
     local open_ports=()
+    local total_ports=$((END_PORT - START_PORT + 1))
+    local current=0
     
     for ((port=$START_PORT; port<=$END_PORT; port++)); do
         # Progress indicator
-        if ((port % 100 == 0)); then
-            echo -ne "${YELLOW}[*] Scanning port $port/$END_PORT...${NC}\r"
-        fi
+        current=$((current + 1))
+        percentage=$((current * 100 / total_ports))
+        echo -ne "${YELLOW}[*] Progress: $current/$total_ports ($percentage%) - Testing port $port...${NC}\r"
         
-        # TCP connection attempt
+        # TCP connection attempt using /dev/tcp (bash built-in)
         (echo >/dev/tcp/$TARGET/$port) 2>/dev/null &
         local pid=$!
         
@@ -120,127 +120,179 @@ tcp_connect_scan() {
             wait $pid 2>/dev/null
         else
             wait $pid 2>/dev/null
-            echo -e "${GREEN}[+] Port $port is OPEN${NC}"
-            open_ports+=($port)
+            if [ $? -eq 0 ]; then
+                echo -e "\n${GREEN}[+] Port $port is OPEN${NC}"
+                open_ports+=($port)
+            fi
         fi
     done
     
-    echo -e "\n${GREEN}[✓] Scan Complete!${NC}"
+    echo -e "\n\n${GREEN}[✓] Scan Complete!${NC}"
     if [ ${#open_ports[@]} -eq 0 ]; then
         echo -e "${YELLOW}[!] No open ports found${NC}"
     else
         echo -e "${GREEN}[+] Open ports: ${open_ports[*]}${NC}"
+        
+        # Try to identify services on open ports
+        echo -e "\n${BLUE}[*] Attempting service identification...${NC}"
+        for port in "${open_ports[@]}"; do
+            service=$(grep -w "^$port/" /etc/services 2>/dev/null | head -1 | awk '{print $1}')
+            if [ -n "$service" ]; then
+                echo -e "${GREEN}[+] Port $port: $service${NC}"
+            else
+                echo -e "${YELLOW}[?] Port $port: Unknown service${NC}"
+            fi
+        done
     fi
 }
 
-# Function for SYN scan using hping3
+# FIXED: Function for SYN scan
 syn_scan() {
     echo -e "\n${CYAN}[*] Starting SYN Stealth Scan on $TARGET${NC}"
     echo -e "${CYAN}[*] This scan is less likely to be logged${NC}\n"
     
-    if ! command -v hping3 &> /dev/null; then
-        echo -e "${RED}[!] hping3 not found. Please install it first.${NC}"
-        return
+    if command -v hping3 &> /dev/null; then
+        echo -e "${BLUE}[*] Using hping3 for SYN scan...${NC}\n"
+        sudo hping3 -S -p $START_PORT-$END_PORT --scan known $TARGET 2>/dev/null
+    elif command -v nmap &> /dev/null; then
+        echo -e "${BLUE}[*] Using nmap for SYN scan...${NC}\n"
+        sudo nmap -sS -p $START_PORT-$END_PORT $TARGET
+    else
+        echo -e "${RED}[!] Neither hping3 nor nmap found for SYN scan.${NC}"
+        echo -e "${YELLOW}[*] Falling back to TCP Connect scan...${NC}\n"
+        tcp_connect_scan
     fi
-    
-    sudo hping3 -S -p $START_PORT-$END_PORT --scan known $TARGET 2>/dev/null
 }
 
-# Function for UDP scan
+# FIXED: Function for UDP scan
 udp_scan() {
     echo -e "\n${CYAN}[*] Starting UDP Scan on $TARGET${NC}"
     echo -e "${YELLOW}[!] UDP scans can be slow and unreliable${NC}\n"
     
-    for ((port=$START_PORT; port<=$END_PORT; port++)); do
-        # UDP scan using nc
-        timeout $TIMEOUT nc -zu $TARGET $port 2>&1 | grep -q "open" && \
-            echo -e "${GREEN}[+] UDP Port $port might be OPEN${NC}"
-    done
+    if command -v nmap &> /dev/null; then
+        echo -e "${BLUE}[*] Using nmap for UDP scan (this may take a while)...${NC}\n"
+        sudo nmap -sU -p $START_PORT-$END_PORT $TARGET
+    else
+        echo -e "${RED}[!] nmap is required for UDP scans.${NC}"
+        echo -e "${YELLOW}[*] Please install nmap: sudo apt-get install nmap${NC}"
+    fi
 }
 
-# Function for aggressive scan with nmap
+# FIXED: Function for aggressive scan with nmap
 nmap_aggressive() {
     echo -e "\n${CYAN}[*] Starting Nmap Aggressive Scan${NC}"
     echo -e "${YELLOW}[!] This scan is very noisy and will be detected${NC}\n"
     
-    nmap -A -T4 $TARGET -p $START_PORT-$END_PORT
+    if command -v nmap &> /dev/null; then
+        nmap -A -T4 $TARGET -p $START_PORT-$END_PORT
+    else
+        echo -e "${RED}[!] nmap is required for aggressive scans.${NC}"
+    fi
 }
 
-# Function for bypass techniques scan
+# FIXED: Function for bypass techniques scan
 bypass_scan() {
     echo -e "\n${CYAN}[*] Starting Firewall/IDS Bypass Scan${NC}"
-    echo -e "${YELLOW}[!] Using decoys and fragmentation${NC}\n"
+    echo -e "${YELLOW}[!] Using decoys and fragmentation techniques${NC}\n"
     
     if ! command -v nmap &> /dev/null; then
         echo -e "${RED}[!] nmap required for this scan${NC}"
         return
     fi
     
-    # Multiple bypass techniques
-    echo -e "${BLUE}[1] Fragment packets (-f)${NC}"
-    sudo nmap -f $TARGET -p $START_PORT-$END_PORT
+    echo -e "${BLUE}Select bypass technique:${NC}"
+    echo -e "${CYAN}[1]${NC} Packet Fragmentation (-f)"
+    echo -e "${CYAN}[2]${NC} Decoy Scan (-D RND:10)"
+    echo -e "${CYAN}[3]${NC} Randomize Port Order (--randomize-hosts)"
+    echo -e "${CYAN}[4]${NC} All Techniques Combined"
+    echo -e "${CYAN}[0]${NC} Back to Main Menu"
     
-    echo -e "\n${BLUE}[2] Decoy scan with random IPs (-D RND:10)${NC}"
-    sudo nmap -D RND:10 $TARGET -p $START_PORT-$END_PORT
+    echo -e "\n${YELLOW}Enter choice:${NC} "
+    read -r bypass_choice
     
-    echo -e "\n${BLUE}[3] Idle zombie scan (-sI)${NC}"
-    echo -e "${YELLOW}[!] Need zombie host IP${NC}"
+    case $bypass_choice in
+        1)
+            echo -e "\n${BLUE}[*] Running fragmented packet scan...${NC}"
+            sudo nmap -f $TARGET -p $START_PORT-$END_PORT
+            ;;
+        2)
+            echo -e "\n${BLUE}[*] Running decoy scan with random IPs...${NC}"
+            sudo nmap -D RND:10 $TARGET -p $START_PORT-$END_PORT
+            ;;
+        3)
+            echo -e "\n${BLUE}[*] Running scan with randomized ports...${NC}"
+            sudo nmap --randomize-hosts -p $START_PORT-$END_PORT $TARGET
+            ;;
+        4)
+            echo -e "\n${BLUE}[*] Running all bypass techniques combined...${NC}"
+            sudo nmap -f -D RND:10 --randomize-hosts -p $START_PORT-$END_PORT $TARGET
+            ;;
+        0)
+            return
+            ;;
+        *)
+            echo -e "${RED}[!] Invalid option${NC}"
+            ;;
+    esac
 }
 
-# Function for service detection
+# FIXED: Function for service detection
 service_detect() {
-    echo -e "\n${CYAN}[*] Detecting services on open ports${NC}\n"
+    echo -e "\n${CYAN}[*] Detecting services on common ports${NC}\n"
     
-    # First do a quick port scan
-    local open_ports=()
-    echo -e "${BLUE}[*] Finding open ports first...${NC}"
+    if ! command -v nc &> /dev/null; then
+        echo -e "${RED}[!] netcat (nc) is required for service detection${NC}"
+        return
+    fi
     
-    for port in $(seq $START_PORT $END_PORT | head -20); do  # Limit to first 20 ports for speed
-        (echo >/dev/tcp/$TARGET/$port) 2>/dev/null && \
-            open_ports+=($port) && \
-            echo -e "${GREEN}[+] Found open port: $port${NC}"
-    done
+    # Common ports to check
+    local common_ports=(21 22 23 25 53 80 110 111 135 139 143 443 445 993 995 1723 3306 3389 5900 8080)
     
-    echo -e "\n${BLUE}[*] Identifying services...${NC}\n"
-    for port in "${open_ports[@]}"; do
+    echo -e "${BLUE}[*] Checking common ports on $TARGET...${NC}\n"
+    
+    for port in "${common_ports[@]}"; do
         echo -ne "${YELLOW}[*] Probing port $port...${NC}\r"
         
-        # Try to grab banner
-        banner=$(timeout 2 nc -vn $TARGET $port 2>&1 | head -1)
-        if [ -n "$banner" ]; then
-            echo -e "${GREEN}[+] Port $port: $banner${NC}"
-        else
-            service=$(grep "^$port/" /etc/services 2>/dev/null | head -1 | cut -f1)
-            if [ -n "$service" ]; then
-                echo -e "${BLUE}[+] Port $port: $service (guessed)${NC}"
+        # Check if port is open
+        if timeout 2 bash -c "echo >/dev/tcp/$TARGET/$port" 2>/dev/null; then
+            echo -e "${GREEN}[+] Port $port is OPEN - ${NC}"
+            
+            # Try to grab banner
+            banner=$(timeout 2 nc -vn $TARGET $port 2>&1 | head -3 | tr -d '\n' | cut -c1-50)
+            if [ -n "$banner" ] && [ "$banner" != " " ]; then
+                echo -e "${GREEN}    Banner: $banner${NC}"
             else
-                echo -e "${YELLOW}[?] Port $port: Unknown service${NC}"
+                # Guess service from port number
+                case $port in
+                    21) echo -e "${BLUE}    Service: FTP${NC}" ;;
+                    22) echo -e "${BLUE}    Service: SSH${NC}" ;;
+                    23) echo -e "${BLUE}    Service: Telnet${NC}" ;;
+                    25) echo -e "${BLUE}    Service: SMTP${NC}" ;;
+                    53) echo -e "${BLUE}    Service: DNS${NC}" ;;
+                    80) echo -e "${BLUE}    Service: HTTP${NC}" ;;
+                    110) echo -e "${BLUE}    Service: POP3${NC}" ;;
+                    111) echo -e "${BLUE}    Service: RPC${NC}" ;;
+                    135) echo -e "${BLUE}    Service: RPC${NC}" ;;
+                    139) echo -e "${BLUE}    Service: NetBIOS${NC}" ;;
+                    143) echo -e "${BLUE}    Service: IMAP${NC}" ;;
+                    443) echo -e "${BLUE}    Service: HTTPS${NC}" ;;
+                    445) echo -e "${BLUE}    Service: SMB${NC}" ;;
+                    993) echo -e "${BLUE}    Service: IMAPS${NC}" ;;
+                    995) echo -e "${BLUE}    Service: POP3S${NC}" ;;
+                    1723) echo -e "${BLUE}    Service: PPTP${NC}" ;;
+                    3306) echo -e "${BLUE}    Service: MySQL${NC}" ;;
+                    3389) echo -e "${BLUE}    Service: RDP${NC}" ;;
+                    5900) echo -e "${BLUE}    Service: VNC${NC}" ;;
+                    8080) echo -e "${BLUE}    Service: HTTP-Alt${NC}" ;;
+                    *) echo -e "${YELLOW}    Service: Unknown${NC}" ;;
+                esac
             fi
         fi
     done
+    echo -e "\n${GREEN}[✓] Service detection complete${NC}"
 }
 
-# Function to show main menu
-show_menu() {
-    echo -e "\n${PURPLE}═══════════════════════════════════════════════════════════${NC}"
-    echo -e "${WHITE}                      MAIN MENU${NC}"
-    echo -e "${PURPLE}═══════════════════════════════════════════════════════════${NC}\n"
-    
-    echo -e "${CYAN}[1]${NC} ${WHITE}Basic TCP Connect Scan${NC}        - Standard port scan"
-    echo -e "${CYAN}[2]${NC} ${WHITE}SYN Stealth Scan${NC}              - Half-open scanning (requires hping3)"
-    echo -e "${CYAN}[3]${NC} ${WHITE}UDP Scan${NC}                       - Scan UDP ports"
-    echo -e "${CYAN}[4]${NC} ${WHITE}Aggressive Nmap Scan${NC}          - Full service detection"
-    echo -e "${CYAN}[5]${NC} ${WHITE}Bypass Techniques${NC}              - Firewall evasion methods"
-    echo -e "${CYAN}[6]${NC} ${WHITE}Service Detection${NC}              - Identify running services"
-    echo -e "${CYAN}[7]${NC} ${WHITE}Custom Port Range${NC}              - Set your own port range"
-    echo -e "${CYAN}[8]${NC} ${WHITE}Set Target IP${NC}                  - Change target address"
-    echo -e "${CYAN}[9]${NC} ${WHITE}Show Current Settings${NC}          - Display current config"
-    echo -e "${CYAN}[0]${NC} ${WHITE}Exit${NC}                           - Quit the scanner"
-    
-    echo -e "\n${PURPLE}═══════════════════════════════════════════════════════════${NC}"
-}
-
-# Function to set custom port range
+# FIXED: Function to set custom port range
 set_port_range() {
     echo -e "\n${CYAN}[*] Current port range: $START_PORT-$END_PORT${NC}"
     echo -e "${YELLOW}Enter new port range (e.g., 1-1000):${NC} "
@@ -249,13 +301,19 @@ set_port_range() {
     if [[ $range =~ ^[0-9]+-[0-9]+$ ]]; then
         START_PORT=$(echo $range | cut -d'-' -f1)
         END_PORT=$(echo $range | cut -d'-' -f2)
-        echo -e "${GREEN}[✓] Port range set to $START_PORT-$END_PORT${NC}"
+        if [ $START_PORT -lt 1 ] || [ $END_PORT -gt 65535 ] || [ $START_PORT -gt $END_PORT ]; then
+            echo -e "${RED}[!] Invalid port range. Using default 1-1024.${NC}"
+            START_PORT=1
+            END_PORT=1024
+        else
+            echo -e "${GREEN}[✓] Port range set to $START_PORT-$END_PORT${NC}"
+        fi
     else
         echo -e "${RED}[!] Invalid format. Using previous range.${NC}"
     fi
 }
 
-# Function to set target
+# FIXED: Function to set target
 set_target() {
     echo -e "\n${CYAN}[*] Current target: $TARGET${NC}"
     echo -e "${YELLOW}Enter target IP address:${NC} "
@@ -269,15 +327,41 @@ set_target() {
     fi
 }
 
-# Function to show current settings
+# FIXED: Function to show current settings
 show_settings() {
     echo -e "\n${CYAN}═════════════════ CURRENT SETTINGS ═════════════════${NC}"
     echo -e "${WHITE}Target IP:${NC}        ${YELLOW}$TARGET${NC}"
     echo -e "${WHITE}Port Range:${NC}        ${YELLOW}$START_PORT-$END_PORT${NC}"
     echo -e "${WHITE}Timeout:${NC}           ${YELLOW}${TIMEOUT}s${NC}"
     echo -e "${WHITE}Threads:${NC}           ${YELLOW}$THREADS${NC}"
-    echo -e "${WHITE}Scan Type:${NC}         ${YELLOW}$SCAN_TYPE${NC}"
+    
+    # Check tool availability
+    echo -e "\n${WHITE}Available Tools:${NC}"
+    command -v nmap &> /dev/null && echo -e "${GREEN}✓ nmap${NC}" || echo -e "${RED}✗ nmap${NC}"
+    command -v nc &> /dev/null && echo -e "${GREEN}✓ netcat${NC}" || echo -e "${RED}✗ netcat${NC}"
+    command -v hping3 &> /dev/null && echo -e "${GREEN}✓ hping3${NC}" || echo -e "${RED}✗ hping3${NC}"
+    
     echo -e "${CYAN}════════════════════════════════════════════════════${NC}\n"
+}
+
+# FIXED: Function to show main menu
+show_menu() {
+    echo -e "\n${PURPLE}═══════════════════════════════════════════════════════════${NC}"
+    echo -e "${WHITE}                      MAIN MENU${NC}"
+    echo -e "${PURPLE}═══════════════════════════════════════════════════════════${NC}\n"
+    
+    echo -e "${CYAN}[1]${NC} ${WHITE}Basic TCP Connect Scan${NC}        - Standard port scan"
+    echo -e "${CYAN}[2]${NC} ${WHITE}SYN Stealth Scan${NC}              - Half-open scanning"
+    echo -e "${CYAN}[3]${NC} ${WHITE}UDP Scan${NC}                       - Scan UDP ports"
+    echo -e "${CYAN}[4]${NC} ${WHITE}Aggressive Nmap Scan${NC}          - Full service detection"
+    echo -e "${CYAN}[5]${NC} ${WHITE}Bypass Techniques${NC}              - Firewall evasion methods"
+    echo -e "${CYAN}[6]${NC} ${WHITE}Service Detection${NC}              - Identify running services"
+    echo -e "${CYAN}[7]${NC} ${WHITE}Custom Port Range${NC}              - Set your own port range"
+    echo -e "${CYAN}[8]${NC} ${WHITE}Set Target IP${NC}                  - Change target address"
+    echo -e "${CYAN}[9]${NC} ${WHITE}Show Current Settings${NC}          - Display current config"
+    echo -e "${CYAN}[0]${NC} ${WHITE}Exit${NC}                           - Quit the scanner"
+    
+    echo -e "\n${PURPLE}═══════════════════════════════════════════════════════════${NC}"
 }
 
 # Main program loop
@@ -338,6 +422,7 @@ main() {
                 ;;
             *)
                 echo -e "${RED}[!] Invalid option. Please choose 0-9.${NC}"
+                sleep 2
                 ;;
         esac
         
